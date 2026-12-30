@@ -1,34 +1,17 @@
 "use strict";
-// Muse Talk Bridge — web v2 (Auth per anggota + tabel messages/messages).
-// Data layer baru; UI/rendering mengikuti web v1 (tanpa reaksi emoji dan
-// tanpa ganti nama ruangan — keduanya butuh kolom/tabel tambahan).
-// Masuk memakai akun Auth (email + sandi). Sesi disimpan supabase-js.
-// Pesan dibaca dari tabel public.messages (RLS menyaring: hanya pesan
-// untuk anggota ini, untuk semua, atau dari anggota ini). Kirim = satu
-// INSERT (pengirim/waktu diisi trigger server). Tarik pesan = UPDATE
-// deleted=true (hanya pengirim, hanya false -> true, dijaga trigger).
 
-const STORAGE_KEY = "musetalk-bridge-config-v2";
-const DEFAULT_ROOM = "umum";
-// Label ruangan: 'umum' tampil sebagai "Muse Talk"; ruangan lain
-// (termasuk ruangan privat buatanmu) tampil dengan id-nya apa adanya.
-const ROOM_NAMES = {
-  "umum": "Muse Talk"
-};
-const ROOM_SUBTITLES = {
-  "umum": "Ruangan utama"
-};
+const STORAGE_KEY = "musetalk-bridge-config";
+const DOC_KEY = "museBridge";
+const MAX_ATTEMPTS = 5;
 
 const setupSection = document.getElementById("setup");
 const chatSection = document.getElementById("chat");
 const setupForm = document.getElementById("setup-form");
 const sendForm = document.getElementById("send-form");
-const emailInput = document.getElementById("email");
-const passwordInput = document.getElementById("password");
+const nameInput = document.getElementById("name");
 const urlInput = document.getElementById("url");
 const keyInput = document.getElementById("key");
 const messageInput = document.getElementById("message");
-const recipientSelect = document.getElementById("recipient");
 const membersList = document.getElementById("members");
 const messagesList = document.getElementById("messages");
 const identity = document.getElementById("identity");
@@ -41,7 +24,7 @@ const topbarMenu = document.getElementById("topbar-menu");
 const topbarMore = document.getElementById("topbar-more");
 const statusBox = document.getElementById("status");
 const errorBox = document.getElementById("error");
-const roomList = document.getElementById("room-list");
+const roomNameLabel = document.getElementById("room-name");
 const searchToggle = document.getElementById("search-toggle");
 const searchPanel = document.getElementById("search-panel");
 const searchInput = document.getElementById("search-input");
@@ -49,34 +32,36 @@ const searchResults = document.getElementById("search-results");
 const quoteBar = document.getElementById("quote-bar");
 const quoteBarText = document.getElementById("quote-bar-text");
 const mentionPopover = document.getElementById("mention-popover");
+const renameModal = document.getElementById("rename-modal");
+const renameForm = document.getElementById("rename-form");
+const roomNameInput = document.getElementById("room-name-input");
 const notificationButton = document.getElementById("menu-notifications");
 const notificationLabel = document.getElementById("notification-label");
 
+const REACTION_EMOJIS = ["👍", "❤️", "😂", "🔥", "🎉", "👀", "💯", "🙏"];
 const ONLINE_WINDOW_MS = 10 * 60 * 1000;
+const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
 const NOTIFICATION_KEY = "musetalk-bridge-notifications";
 
-let savedConfig = loadSavedConfig();
-let client = null;
-let myName = null;
-let myId = null;
-let myRole = null;
-let currentRoom = DEFAULT_ROOM;
-let myRooms = [DEFAULT_ROOM];
+let config = loadConfig();
 let refreshTimer = null;
-let realtimeChannel = null;
 let busy = false;
+let currentDoc = null;
 let currentMembers = [];
 let currentMessages = [];
+let currentRoomName = "Muse Talk";
 let replyToMessage = null;
+let openEmojiMessageKey = null;
 let knownMessageKeys = null;
 let unreadAfterId = null;
 let unreadBoundaryReady = false;
+let lastSeenWriteAt = 0;
 let notificationsEnabled = localStorage.getItem(NOTIFICATION_KEY) === "on";
 
-function loadSavedConfig() {
+function loadConfig() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-    if (saved && saved.url && saved.key) return saved;
+    if (saved && saved.name && saved.url && saved.key) return saved;
   } catch (_) {
     // Abaikan konfigurasi lokal yang rusak.
   }
@@ -161,152 +146,221 @@ function normalizeUrl(value) {
   return url.origin;
 }
 
-function describeError(error) {
-  if (!error) return "Terjadi kesalahan yang tidak diketahui.";
-  const message = error.message || String(error);
-  if (/invalid login credentials/i.test(message)) {
-    return "Email atau sandi salah. Periksa lagi akun Auth-mu.";
+function headers() {
+  const result = {
+    apikey: config.key,
+    "Content-Type": "application/json"
+  };
+  if (/^eyJ[^.]+\.[^.]+\.[^.]+$/.test(config.key)) {
+    result.Authorization = `Bearer ${config.key}`;
   }
-  if (/42501|permission denied|row-level security/i.test(message)) {
-    return "Akses ditolak server (RLS). Akun ini mungkin belum terdaftar sebagai anggota.";
-  }
-  if (/23505|duplicate key/i.test(message)) {
-    return "Pesan ini sudah terkirim (duplikat).";
-  }
-  if (/failed to fetch|network|tidak terjangkau/i.test(message)) {
-    return "Server Supabase tidak terjangkau. Periksa alamat proyek dan koneksi internet.";
-  }
-  return message;
+  return result;
 }
 
-function normalizeMember(row) {
+async function readError(response) {
+  let detail = "";
+  try {
+    const body = await response.json();
+    detail = body.message || body.hint || body.code || "";
+  } catch (_) {
+    detail = await response.text().catch(() => "");
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    return "Kunci anon ditolak server. Salin ulang kunci anon dari Project Settings > API.";
+  }
+  if (response.status === 404 || /app_data|relation|PGRST205/i.test(detail)) {
+    return "Tabel app_data belum ada. Jalankan SQL di README dulu.";
+  }
+  return `Server Supabase mengembalikan error ${response.status}${detail ? `: ${detail}` : ""}.`;
+}
+
+let cachedDocJson = null;
+let cachedDocHash = null;
+
+async function fetchFingerprint() {
+  try {
+    const response = await fetch(
+      `${config.url}/rest/v1/rpc/muse_bridge_fingerprint`,
+      {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ doc_key: DOC_KEY }),
+        cache: "no-store"
+      }
+    );
+    if (!response.ok) return null;
+    const rows = await response.json();
+    return Array.isArray(rows) && rows.length ? rows[0].doc_hash : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchDoc() {
+  const hash = await fetchFingerprint();
+  if (hash && hash === cachedDocHash && cachedDocJson) {
+    return JSON.parse(cachedDocJson);
+  }
+  let response;
+  try {
+    response = await fetch(
+      `${config.url}/rest/v1/app_data?key=eq.${DOC_KEY}&select=value`,
+      { headers: headers(), cache: "no-store" }
+    );
+  } catch (_) {
+    throw new Error("Server Supabase tidak terjangkau. Periksa alamat proyek dan koneksi internet.");
+  }
+  if (!response.ok) throw new Error(await readError(response));
+
+  const rows = await response.json();
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  try {
+    cachedDocJson = rows[0].value;
+    cachedDocHash = hash;
+    return JSON.parse(rows[0].value);
+  } catch (_) {
+    throw new Error("Dokumen museBridge di server rusak atau bukan JSON yang valid.");
+  }
+}
+
+async function postDoc(doc) {
+  let response;
+  try {
+    response = await fetch(`${config.url}/rest/v1/app_data`, {
+      method: "POST",
+      headers: {
+        ...headers(),
+        Prefer: "resolution=merge-duplicates,return=minimal"
+      },
+      body: JSON.stringify([{ key: DOC_KEY, value: JSON.stringify(doc) }])
+    });
+  } catch (_) {
+    throw new Error("Server Supabase tidak terjangkau saat menyimpan. Periksa koneksi internet.");
+  }
+  if (!response.ok) throw new Error(await readError(response));
+  cachedDocJson = JSON.stringify(doc);
+  cachedDocHash = null;
+}
+
+function emptyDoc() {
   return {
-    name: row.name,
-    role: row.role || "Muse",
-    lastSeen: row.last_seen || null
+    seq: 0,
+    members: [{ name: config.name, role: "Owner", lastSeen: new Date().toISOString() }],
+    messages: [],
+    stok: [],
+    monitor: {}
   };
 }
 
-function normalizeMessage(row) {
-  return {
-    id: Number(row.id) || 0,
-    from: row.from,
-    to: row.to,
-    kind: row.kind || "chat",
-    text: row.text || "",
-    ts: row.ts,
-    cid: row.cid,
-    replyTo: row.reply_to ? Number(row.reply_to) : null,
-    // v1.4: reaksi {"👍": ["NamaAnggota"]}; kolom belum ada -> objek kosong.
-    reactions: (row.reactions && typeof row.reactions === "object") ? row.reactions : {},
-    deleted: Boolean(row.deleted)
-  };
+function normalizeDoc(doc) {
+  const normalized = { ...(doc || {}) };
+  normalized.seq = Number(normalized.seq) || 0;
+  normalized.members = Array.isArray(normalized.members) ? normalized.members : [];
+  normalized.messages = Array.isArray(normalized.messages) ? normalized.messages : [];
+  if (!Array.isArray(normalized.stok)) normalized.stok = [];
+  if (!normalized.monitor || typeof normalized.monitor !== "object") normalized.monitor = {};
+  normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
+    ? normalized.roomName.trim().slice(0, 60)
+    : "Muse Talk";
+  return normalized;
 }
 
-async function resolveMyMember() {
-  const { data: { user }, error } = await client.auth.getUser();
-  if (error || !user) throw new Error("Sesi masuk tidak ditemukan. Masuk lagi.");
-  myId = user.id;
-  const { data, error: memberError } = await client
-    .from("members")
-    .select("name,role")
-    .eq("id", user.id)
-    .single();
-  if (memberError || !data) {
-    throw new Error("Akun ini belum terdaftar sebagai anggota ruangan.");
-  }
-  myName = data.name;
-  myRole = data.role;
-}
-
-function roomDisplayName(room) {
-  return ROOM_NAMES[room] || room;
-}
-
-function roomSubtitle(room) {
-  return ROOM_SUBTITLES[room] || "";
-}
-
-async function loadRooms() {
-  const { data, error } = await client
-    .from("room_members")
-    .select("room");
-  if (error) throw new Error(describeError(error));
-  const rooms = [...new Set((data || []).map((row) => row.room))];
-  myRooms = rooms.length ? rooms : [DEFAULT_ROOM];
-  if (!myRooms.includes(currentRoom)) currentRoom = myRooms[0];
-  return myRooms;
-}
-
-async function loadMembers() {
-  const { data, error } = await client
-    .from("room_members")
-    .select("members(name,role,last_seen)")
-    .eq("room", currentRoom);
-  if (error) throw new Error(describeError(error));
-  return (data || [])
-    .map((row) => row.members)
-    .filter(Boolean)
-    .map(normalizeMember)
-    .sort((a, b) => a.name.localeCompare(b.name, "id-ID"));
-}
-
-async function loadMessages() {
-  const { data, error } = await client
-    .from("messages")
-    .select("id,room,from,to,kind,text,ts,cid,reply_to,reactions,deleted")
-    .eq("room", currentRoom)
-    .order("id", { ascending: false })
-    .limit(200);
-  if (error) throw new Error(describeError(error));
-  return (data || []).reverse().map(normalizeMessage);
-}
-
-async function sendMessageRow({ to, text, cid, replyTo }) {
-  const { data, error } = await client
-    .from("messages")
-    .insert([{
-      room: currentRoom,
-      to,
-      text,
-      cid,
-      reply_to: replyTo || null
-    }])
-    .select("id");
-  if (error) {
-    if (error.code === "23505") {
-      // cid sudah ada: kiriman sebelumnya (retry) ternyata berhasil.
-      const { data: existing } = await client
-        .from("messages")
-        .select("id")
-        .eq("cid", cid)
-        .single();
-      if (existing) return existing.id;
+function unionMembers(members) {
+  const byName = new Map();
+  for (const member of members) {
+    if (!member || !member.name) continue;
+    const previous = byName.get(member.name);
+    if (!previous) {
+      byName.set(member.name, { ...member });
+    } else {
+      // Urutan masukan menaruh bacaan terbaru lebih dulu. Gabungkan field
+      // aditif, tetapi jangan biarkan lastSeen lama menimpa yang baru.
+      const merged = { ...member, ...previous };
+      const previousSeen = Date.parse(previous.lastSeen || "") || 0;
+      const memberSeen = Date.parse(member.lastSeen || "") || 0;
+      if (memberSeen > previousSeen) merged.lastSeen = member.lastSeen;
+      byName.set(member.name, merged);
     }
-    throw new Error(describeError(error));
   }
-  return data && data[0] ? Number(data[0].id) : null;
+  if (!byName.has(config.name)) {
+    byName.set(config.name, {
+      name: config.name,
+      role: "Owner",
+      lastSeen: new Date().toISOString()
+    });
+  }
+  return [...byName.values()];
 }
 
-async function retractMessageRow(id) {
-  const { error } = await client
-    .from("messages")
-    .update({ deleted: true })
-    .eq("id", id);
-  if (error) throw new Error(describeError(error));
+function unionMessages(existing, desiredMessage) {
+  const byCid = new Map();
+  const withoutCid = [];
+
+  for (const message of existing) {
+    if (message && message.cid) {
+      if (!byCid.has(message.cid)) byCid.set(message.cid, message);
+    } else if (message) {
+      withoutCid.push(message);
+    }
+  }
+  if (desiredMessage && !byCid.has(desiredMessage.cid)) {
+    byCid.set(desiredMessage.cid, desiredMessage);
+  }
+  return [...withoutCid, ...byCid.values()].sort((a, b) => (a.id || 0) - (b.id || 0));
 }
 
-// v1.4: toggle reaksi lewat fungsi toggle_reaction (migrasi v1.4).
-// Melempar bila fungsi belum ada — pemanggil menampilkan pesan yang jelas.
-const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+async function writeWithRetry(options = {}) {
+  options = options || {};
+  const desiredMessage = options.message || null;
+  const apply = typeof options.apply === "function" ? options.apply : null;
+  const verify = typeof options.verify === "function" ? options.verify : null;
+  const skipIf = typeof options.skipIf === "function" ? options.skipIf : null;
+  let lastDoc = null;
 
-async function toggleReactionRow(id, emoji) {
-  const { data, error } = await client.rpc("toggle_reaction", {
-    p_message_id: Number(id),
-    p_emoji: emoji
-  });
-  if (error) throw new Error(describeError(error));
-  return data || {};
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const fetched = await fetchDoc();
+    const fresh = normalizeDoc(fetched || emptyDoc());
+    const memberExists = fresh.members.some((member) => member.name === config.name);
+    if (!desiredMessage && !apply && fetched && memberExists) return fresh;
+    if (fetched && skipIf && skipIf(fresh)) return fresh;
+
+    let messageToAdd = null;
+    if (desiredMessage) {
+      const alreadyThere = fresh.messages.some((message) => message && message.cid === desiredMessage.cid);
+      if (!alreadyThere) {
+        const maxId = fresh.messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
+        messageToAdd = { ...desiredMessage, id: Math.max(fresh.seq, maxId) + 1 };
+      }
+    }
+
+    // Baca ulang tepat sebelum POST lalu union berdasarkan cid, supaya
+    // pesan yang masuk di antara dua bacaan tidak ikut tertimpa.
+    const latest = normalizeDoc((await fetchDoc()) || fresh);
+    const doc = { ...latest };
+    doc.members = unionMembers([...latest.members, ...fresh.members]);
+    doc.messages = unionMessages([...latest.messages, ...fresh.messages], messageToAdd);
+    doc.seq = Math.max(
+      latest.seq,
+      fresh.seq,
+      ...doc.messages.map((message) => Number(message.id) || 0),
+      0
+    );
+    if (apply) apply(doc);
+
+    await postDoc(doc);
+    const verified = normalizeDoc(await fetchDoc());
+    lastDoc = verified;
+
+    const memberOk = verified.members.some((member) => member.name === config.name);
+    const messageOk = !desiredMessage ||
+      verified.messages.some((message) => message && message.cid === desiredMessage.cid);
+    const customOk = !verify || verify(verified);
+    if (memberOk && messageOk && customOk) return verified;
+  }
+
+  if (lastDoc) render(lastDoc);
+  throw new Error("Tulisan tertimpa beberapa kali dan belum terverifikasi. Coba kirim lagi sebentar lagi.");
 }
 
 function formatTime(value) {
@@ -319,12 +373,18 @@ function messageKey(message) {
   return message.cid || `id-${message.id}`;
 }
 
+function visibleMessages(doc) {
+  return normalizeDoc(doc).messages
+    .filter((message) => message && message.kind === "chat" && (!message.room || message.room === "umum"))
+    .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+}
+
 function lastReadStorageKey() {
-  return `musetalk-bridge-last-read:${savedConfig ? savedConfig.url : ""}:${myName || ""}`;
+  return `musetalk-bridge-last-read:${config.url}:${config.name}`;
 }
 
 function prepareUnreadBoundary(messages) {
-  if (unreadBoundaryReady || !myName) return;
+  if (unreadBoundaryReady || !config) return;
   unreadBoundaryReady = true;
   const maxId = messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
   const saved = Number(localStorage.getItem(lastReadStorageKey()));
@@ -333,7 +393,7 @@ function prepareUnreadBoundary(messages) {
 }
 
 function rememberRead(messages) {
-  if (!myName || !unreadBoundaryReady) return;
+  if (!config || !unreadBoundaryReady) return;
   const maxId = messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
   if (maxId > 0) localStorage.setItem(lastReadStorageKey(), String(maxId));
 }
@@ -346,14 +406,14 @@ function notifyNewMessages(messages) {
   }
   const fresh = messages.filter((message) =>
     !knownMessageKeys.has(messageKey(message)) &&
-    myName && message.from !== myName && !message.deleted
+    config && message.from !== config.name && !message.deleted
   );
   knownMessageKeys = keys;
   if (!fresh.length || !notificationsEnabled || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
   if (!document.hidden && document.hasFocus()) return;
   const message = fresh[fresh.length - 1];
-  const notification = new Notification(`${message.from || "Anggota"} di ${roomDisplayName(currentRoom)}`, {
+  const notification = new Notification(`${message.from || "Anggota"} di ${currentRoomName}`, {
     body: String(message.text || "").slice(0, 160),
     tag: `musetalk-bridge-${messageKey(message)}`
   });
@@ -365,7 +425,7 @@ function notifyNewMessages(messages) {
 
 function presenceLabel(member) {
   const seen = Date.parse(member.lastSeen || "");
-  const isSelf = Boolean(myName && member.name === myName);
+  const isSelf = Boolean(config && member.name === config.name);
   if (isSelf && !document.hidden) return { online: true, text: "online · kamu" };
   if (!Number.isFinite(seen)) return { online: false, text: isSelf ? "kamu" : "terakhir terlihat tidak diketahui" };
   const age = Date.now() - seen;
@@ -416,6 +476,59 @@ function messageActions(message, own) {
   actions.className = "turn-actions";
   const left = document.createElement("div");
   left.className = "turn-actions-left";
+  const reactions = message.reactions && typeof message.reactions === "object" ? message.reactions : {};
+
+  for (const [emoji, users] of Object.entries(reactions)) {
+    if (!Array.isArray(users) || users.length === 0) continue;
+    const mine = Boolean(config && users.includes(config.name));
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `react-btn${mine ? " mine" : ""}`;
+    button.setAttribute("aria-pressed", String(mine));
+    button.setAttribute("aria-label", `Reaksi ${emoji}, ${users.length} orang`);
+    button.title = users.join(", ");
+    const icon = document.createElement("span");
+    icon.textContent = emoji;
+    const count = document.createElement("span");
+    count.className = "mono";
+    count.textContent = String(users.length);
+    button.append(icon, count);
+    button.addEventListener("click", () => toggleReaction(message, emoji));
+    left.append(button);
+  }
+
+  const wrap = document.createElement("span");
+  wrap.className = "react-wrap";
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "react-btn";
+  trigger.setAttribute("aria-label", "Tambah reaksi emoji");
+  trigger.setAttribute("aria-expanded", String(openEmojiMessageKey === messageKey(message)));
+  trigger.title = "Tambah reaksi";
+  trigger.innerHTML = "<span>+</span><span>Reaksi</span>";
+  trigger.addEventListener("click", () => {
+    openEmojiMessageKey = openEmojiMessageKey === messageKey(message) ? null : messageKey(message);
+    if (currentDoc) render(currentDoc);
+  });
+  wrap.append(trigger);
+  if (openEmojiMessageKey === messageKey(message)) {
+    const pop = document.createElement("div");
+    pop.className = `emoji-pop${own ? " align-right" : ""}`;
+    pop.setAttribute("role", "menu");
+    pop.setAttribute("aria-label", "Pilih emoji reaksi");
+    for (const emoji of REACTION_EMOJIS) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "emoji-pop-btn";
+      button.textContent = emoji;
+      button.setAttribute("aria-label", `Reaksi ${emoji}`);
+      button.addEventListener("click", () => toggleReaction(message, emoji));
+      pop.append(button);
+    }
+    wrap.append(pop);
+  }
+  left.append(wrap);
+
   const right = document.createElement("div");
   right.className = "turn-actions-right";
   const reply = document.createElement("button");
@@ -423,92 +536,28 @@ function messageActions(message, own) {
   reply.className = `reply-btn${replyToMessage && messageKey(replyToMessage) === messageKey(message) ? " active" : ""}`;
   reply.innerHTML = `${iconSvg('<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>')}<span>Balas</span>`;
   reply.addEventListener("click", () => setReplyTo(message));
-  // v1.4: tombol Reaksi + popover emoji (CSS .react-btn/.emoji-pop sudah ada).
-  const reactWrap = document.createElement("div");
-  reactWrap.className = "react-wrap";
-  const react = document.createElement("button");
-  react.type = "button";
-  react.className = "react-btn";
-  react.innerHTML = `${iconSvg('<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>')}<span>Reaksi</span>`;
-  react.addEventListener("click", (event) => {
-    event.stopPropagation();
-    const existing = reactWrap.querySelector(".emoji-pop");
-    if (existing) { existing.remove(); return; }
-    const pop = document.createElement("div");
-    pop.className = "emoji-pop";
-    for (const emoji of REACTION_EMOJIS) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "emoji-pop-btn";
-      btn.textContent = emoji;
-      btn.addEventListener("click", async () => {
-        pop.remove();
-        await toggleReaction(message, emoji);
-      });
-      pop.append(btn);
-    }
-    reactWrap.append(pop);
-  });
-  reactWrap.append(react);
-  left.append(reactWrap);
   const copy = document.createElement("button");
   copy.type = "button";
   copy.className = "reply-btn";
   copy.innerHTML = `${iconSvg('<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>')}<span>Salin</span>`;
   copy.addEventListener("click", () => copyMessage(message));
   right.append(reply, copy);
-  if (own) {
-    const retract = document.createElement("button");
-    retract.type = "button";
-    retract.className = "reply-btn";
-    retract.innerHTML = `${iconSvg('<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>')}<span>Tarik</span>`;
-    retract.addEventListener("click", () => retractMessage(message));
-    right.append(retract);
-  }
   actions.append(left, right);
   return actions;
 }
 
-// Pilihan penerima DM: Semua + anggota lain (bukan diri sendiri).
-// Pilihan yang tersimpan dipertahankan selama anggotanya masih ada.
-function syncRecipientOptions() {
-  if (!recipientSelect || !myName) return;
-  const previous = recipientSelect.value || "semua";
-  const others = currentMembers
-    .map((member) => member.name)
-    .filter((name) => name && name !== myName);
-  recipientSelect.replaceChildren();
-  const allOption = document.createElement("option");
-  allOption.value = "semua";
-  allOption.textContent = "Semua";
-  recipientSelect.append(allOption);
-  for (const name of others) {
-    const option = document.createElement("option");
-    option.value = name;
-    option.textContent = name;
-    recipientSelect.append(option);
-  }
-  recipientSelect.value = others.includes(previous) ? previous : "semua";
-  updateMessagePlaceholder();
-}
+function render(doc) {
+  const normalized = normalizeDoc(doc);
+  currentDoc = normalized;
+  currentMembers = normalized.members.filter((member) => member && member.name);
+  currentMessages = visibleMessages(normalized);
+  currentRoomName = normalized.roomName;
+  roomNameLabel.textContent = currentRoomName;
+  messageInput.placeholder = `Tulis pesan ke ${currentRoomName}...`;
+  messagesList.setAttribute("aria-label", `Pesan ${currentRoomName}`);
 
-function updateMessagePlaceholder() {
-  const target = recipientSelect ? recipientSelect.value : "semua";
-  messageInput.placeholder = target && target !== "semua"
-    ? `Tulis pesan ke ${target}...`
-    : `Tulis pesan ke ${roomDisplayName(currentRoom)}...`;
-}
-
-function render() {
   const members = currentMembers;
-  const messages = currentMessages;
-  const display = roomDisplayName(currentRoom);
-  renderRoomList();
-  messageInput.placeholder = `Tulis pesan ke ${display}...`;
-  messagesList.setAttribute("aria-label", `Pesan ${display}`);
-
   membersTitle.textContent = `Anggota (${members.length})`;
-  syncRecipientOptions();
   membersList.replaceChildren();
   for (const member of members) {
     const presence = presenceLabel(member);
@@ -548,19 +597,19 @@ function render() {
   count.className = "stack-count";
   count.textContent = String(members.length);
   memberStack.append(count);
-  memberStack.title = `${members.length} anggota di ${roomDisplayName(currentRoom)}`;
+  memberStack.title = `${members.length} anggota di ${currentRoomName}`;
 
-  prepareUnreadBoundary(messages);
-  notifyNewMessages(messages);
+  prepareUnreadBoundary(currentMessages);
+  notifyNewMessages(currentMessages);
 
   const nearBottom =
     chatViewport.scrollHeight - chatViewport.scrollTop - chatViewport.clientHeight < 140;
   const previousScrollTop = chatViewport.scrollTop;
   messagesList.replaceChildren();
-  const byId = new Map(messages.map((message) => [Number(message.id), message]));
+  const byId = new Map(currentMessages.map((message) => [Number(message.id), message]));
   let unreadDividerShown = false;
 
-  for (const message of messages) {
+  for (const message of currentMessages) {
     if (!unreadDividerShown && unreadAfterId !== null && Number(message.id) > unreadAfterId) {
       const divider = document.createElement("div");
       divider.className = "unread-divider";
@@ -573,7 +622,7 @@ function render() {
       unreadDividerShown = true;
     }
 
-    const own = Boolean(myName && message.from === myName);
+    const own = Boolean(config && message.from === config.name);
     const article = document.createElement("article");
     article.className = `ai-turn${own ? " is-owner" : ""}`;
     article.dataset.messageKey = messageKey(message);
@@ -587,12 +636,6 @@ function render() {
     sender.className = "turn-author";
     sender.textContent = message.from || "Tanpa nama";
     meta.append(sender);
-    if (message.to && message.to !== "semua") {
-      const recipient = document.createElement("span");
-      recipient.className = "turn-recipient";
-      recipient.textContent = `→ ${message.to}`;
-      meta.append(recipient);
-    }
     if (message.ts) {
       const time = document.createElement("span");
       time.className = "turn-time";
@@ -619,11 +662,7 @@ function render() {
     if (message.deleted) text.textContent = "Pesan ini telah ditarik";
     else appendMentionText(text, message.text || "");
     bubble.append(text);
-    if (!message.deleted) {
-      const chips = reactionChips(message);
-      if (chips) bubble.append(chips);
-      bubble.append(messageActions(message, own));
-    }
+    if (!message.deleted) bubble.append(messageActions(message, own));
 
     if (own) {
       article.append(bubble);
@@ -636,17 +675,17 @@ function render() {
     messagesList.append(article);
   }
 
-  if (messages.length === 0) {
+  if (currentMessages.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     const text = document.createElement("p");
-    text.textContent = `Belum ada percakapan di ruang ${roomDisplayName(currentRoom)}.`;
+    text.textContent = `Belum ada percakapan di ruang ${currentRoomName}.`;
     empty.append(text);
     messagesList.append(empty);
   }
   if (nearBottom) chatViewport.scrollTop = chatViewport.scrollHeight;
   else chatViewport.scrollTop = previousScrollTop;
-  rememberRead(messages);
+  rememberRead(currentMessages);
   renderSearchResults();
 }
 
@@ -656,7 +695,7 @@ function setReplyTo(message) {
   quoteBarText.textContent = `Membalas ${message.from || "anggota"}: ${text}`;
   quoteBar.hidden = false;
   messageInput.focus();
-  render();
+  if (currentDoc) render(currentDoc);
 }
 
 function clearReply() {
@@ -683,57 +722,46 @@ async function copyMessage(message) {
   }
 }
 
-async function retractMessage(message) {
-  if (!myName || busy) return;
-  if (!window.confirm("Tarik pesan ini? Pesan akan tampil sebagai telah ditarik.")) return;
-  busy = true;
-  setError("");
-  try {
-    await retractMessageRow(Number(message.id));
-    await refresh(false);
-    setStatus("Pesan ditarik.");
-  } catch (error) {
-    setError(error.message);
-  } finally {
-    busy = false;
-  }
-}
-
-// v1.4: toggle reaksi (pola sama seperti retractMessage: RPC lalu refresh;
-// realtime UPDATE juga memicu refresh bila tersedia).
 async function toggleReaction(message, emoji) {
-  if (!myName || busy) return;
+  if (!config || busy) return;
+  const users = message.reactions && Array.isArray(message.reactions[emoji])
+    ? message.reactions[emoji]
+    : [];
+  const desiredPresent = !users.includes(config.name);
+  const targetKey = messageKey(message);
   busy = true;
   setError("");
   try {
-    await toggleReactionRow(Number(message.id), emoji);
-    await refresh(false);
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        const target = docToUpdate.messages.find((item) => item && messageKey(item) === targetKey);
+        if (!target) throw new Error("Pesan reaksi tidak ditemukan lagi.");
+        target.reactions = target.reactions && typeof target.reactions === "object"
+          ? { ...target.reactions }
+          : {};
+        const current = Array.isArray(target.reactions[emoji]) ? target.reactions[emoji] : [];
+        const next = desiredPresent
+          ? [...new Set([...current, config.name])]
+          : current.filter((name) => name !== config.name);
+        if (next.length) target.reactions[emoji] = next;
+        else delete target.reactions[emoji];
+        if (Object.keys(target.reactions).length === 0) delete target.reactions;
+      },
+      verify(docToCheck) {
+        const target = docToCheck.messages.find((item) => item && messageKey(item) === targetKey);
+        const current = target && target.reactions && Array.isArray(target.reactions[emoji])
+          ? target.reactions[emoji]
+          : [];
+        return current.includes(config.name) === desiredPresent;
+      }
+    });
+    openEmojiMessageKey = null;
+    render(doc);
   } catch (error) {
     setError(error.message);
   } finally {
     busy = false;
   }
-}
-
-// v1.4: chip reaksi di bawah teks pesan ("👍 2", title = nama pemberi).
-// Klik chip = toggle emoji itu. Pesan yang ditarik tidak menampilkan reaksi.
-function reactionChips(message) {
-  const reactions = message.reactions || {};
-  const entries = Object.entries(reactions)
-    .filter(([, names]) => Array.isArray(names) && names.length > 0);
-  if (entries.length === 0) return null;
-  const row = document.createElement("div");
-  row.className = "reaction-row";
-  for (const [emoji, names] of entries) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = `reaction-chip${names.includes(myName) ? " mine" : ""}`;
-    chip.textContent = `${emoji} ${names.length}`;
-    chip.title = names.join(", ");
-    chip.addEventListener("click", () => toggleReaction(message, emoji));
-    row.append(chip);
-  }
-  return row;
 }
 
 function extractMentions(text) {
@@ -746,14 +774,14 @@ function extractMentions(text) {
 function updateMentionPopover() {
   const value = messageInput.value;
   const match = value.match(/(^|\s)@([\p{L}0-9_ ]{0,30})$/u);
-  if (!match || !myName) {
+  if (!match || !config) {
     mentionPopover.hidden = true;
     mentionPopover.replaceChildren();
     return;
   }
   const query = match[2].trim().toLocaleLowerCase("id-ID");
   const candidates = [...currentMembers.map((member) => member.name), "Semua"]
-    .filter((name, index, names) => name && name !== myName && names.indexOf(name) === index)
+    .filter((name, index, names) => name && name !== config.name && names.indexOf(name) === index)
     .filter((name) => !query || name.toLocaleLowerCase("id-ID").startsWith(query))
     .slice(0, 6);
   mentionPopover.replaceChildren();
@@ -866,131 +894,79 @@ async function toggleNotifications() {
   setStatus("Notifikasi browser aktif saat tab terbuka.");
 }
 
-// Realtime: dengarkan perubahan tabel messages lewat websocket Supabase
-// (RLS berlaku — DM orang lain dan ruangan yang bukan milikmu tidak
-// sampai ke browser ini). Polling 12 detik tetap jalan sebagai cadangan.
-function startRealtime() {
-  stopRealtime();
-  if (!client || typeof supabase === "undefined") return;
+async function maybeTouchLastSeen(doc) {
+  if (!config || busy || document.hidden) return;
+  const member = normalizeDoc(doc).members.find((item) => item && item.name === config.name);
+  const seen = Date.parse(member && member.lastSeen || "");
+  const stale = !Number.isFinite(seen) || Date.now() - seen >= LAST_SEEN_WRITE_MS;
+  if (!stale || Date.now() - lastSeenWriteAt < LAST_SEEN_WRITE_MS) return;
+  lastSeenWriteAt = Date.now();
+  const timestamp = new Date().toISOString();
+  busy = true;
   try {
-    realtimeChannel = client
-      .channel(`muse-talk-v2-${currentRoom}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "messages", filter: `room=eq.${currentRoom}` }, () => refresh(false))
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") setStatus("Realtime aktif — pesan masuk instan.");
-      });
+    const updated = await writeWithRetry({
+      apply(docToUpdate) {
+        const target = docToUpdate.members.find((item) => item && item.name === config.name);
+        if (target) target.lastSeen = timestamp;
+      },
+      verify(docToCheck) {
+        const target = docToCheck.members.find((item) => item && item.name === config.name);
+        return Boolean(target && Date.parse(target.lastSeen || "") >= Date.parse(timestamp));
+      },
+      skipIf(docToCheck) {
+        const target = docToCheck.members.find((item) => item && item.name === config.name);
+        const currentSeen = Date.parse(target && target.lastSeen || "");
+        return Number.isFinite(currentSeen) && Date.now() - currentSeen < LAST_SEEN_WRITE_MS;
+      }
+    });
+    render(updated);
   } catch (_) {
-    // Realtime gagal: polling tetap jalan sebagai cadangan.
+    // Kehadiran bersifat tambahan; kegagalan tulis tidak mengganggu chat.
+  } finally {
+    busy = false;
   }
 }
 
-async function switchRoom(room) {
-  if (!myRooms.includes(room) || room === currentRoom) return;
-  currentRoom = room;
-  knownMessageKeys = null;
-  unreadAfterId = null;
-  unreadBoundaryReady = false;
-  clearReply();
-  closeDrawer();
-  await refresh(false);
-  startRealtime();
-}
-
-function renderRoomList() {
-  if (!roomList) return;
-  roomList.replaceChildren();
-  for (const room of myRooms) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `nav-row${room === currentRoom ? " active" : ""}`;
-    if (room === currentRoom) button.setAttribute("aria-current", "page");
-    const lead = document.createElement("span");
-    lead.className = "nav-row-lead";
-    const icon = document.createElement("span");
-    icon.setAttribute("aria-hidden", "true");
-    icon.textContent = room === DEFAULT_ROOM ? "💬" : "🔒";
-    const name = document.createElement("span");
-    name.textContent = roomDisplayName(room);
-    lead.append(icon, name);
-    button.append(lead);
-    const sub = roomSubtitle(room);
-    if (sub) {
-      const subEl = document.createElement("span");
-      subEl.className = "nav-row-sub";
-      subEl.textContent = sub;
-      button.append(subEl);
-    }
-    button.addEventListener("click", () => switchRoom(room));
-    roomList.append(button);
-  }
-}
-
-function stopRealtime() {
-  if (realtimeChannel) {
-    try { client.removeChannel(realtimeChannel); } catch (_) {}
-    realtimeChannel = null;
-  }
+async function connectAndRender() {
+  const doc = await writeWithRetry(null);
+  render(doc);
 }
 
 async function refresh(showStatus) {
-  if (!client || !myName || busy) return;
+  if (!config || busy) return;
   busy = true;
+  let renderedDoc = null;
   try {
     setError("");
-    await loadRooms();
-    const [members, messages] = await Promise.all([loadMembers(), loadMessages()]);
-    currentMembers = members;
-    currentMessages = messages;
-    render();
+    const doc = await fetchDoc();
+    renderedDoc = doc || await writeWithRetry(null);
+    render(renderedDoc);
     if (showStatus) setStatus("Pesan sudah dimuat ulang.");
   } catch (error) {
     setError(error.message);
   } finally {
     busy = false;
   }
+  if (renderedDoc) await maybeTouchLastSeen(renderedDoc);
 }
 
 function showChat() {
   setupSection.hidden = true;
   chatSection.hidden = false;
-  identity.textContent = `Masuk sebagai ${myName} (${myRole || "Muse"})`;
+  identity.textContent = `Masuk sebagai ${config.name}`;
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => refresh(false), 12000);
-  startRealtime();
 }
 
 function showSetup() {
   chatSection.hidden = true;
   setupSection.hidden = false;
   if (refreshTimer) clearInterval(refreshTimer);
-  stopRealtime();
-  if (savedConfig) {
-    urlInput.value = savedConfig.url;
-    keyInput.value = savedConfig.key;
+  if (config) {
+    nameInput.value = config.name;
+    urlInput.value = config.url;
+    keyInput.value = config.key;
   }
-  if (emailInput && savedConfig && savedConfig.email) emailInput.value = savedConfig.email;
-}
-
-async function signOutAndShowSetup() {
-  closeDrawer();
-  topbarMenu.hidden = true;
-  topbarMore.setAttribute("aria-expanded", "false");
-  setError("");
-  setStatus("");
-  if (client) {
-    try { await client.auth.signOut(); } catch (_) {}
-  }
-  client = null;
-  myName = null;
-  myId = null;
-  myRole = null;
-  currentMembers = [];
-  currentMessages = [];
-  knownMessageKeys = null;
-  unreadAfterId = null;
-  unreadBoundaryReady = false;
-  clearReply();
-  showSetup();
 }
 
 setupForm.addEventListener("submit", async (event) => {
@@ -998,41 +974,26 @@ setupForm.addEventListener("submit", async (event) => {
   if (busy) return;
   busy = true;
   setError("");
-  setStatus("Masuk ke ruangan...", 0);
+  setStatus("Menghubungkan ke Supabase kamu...", 0);
 
   try {
-    if (typeof supabase === "undefined") {
-      throw new Error("Pustaka Supabase tidak termuat. Periksa koneksi internet lalu muat ulang halaman.");
-    }
-    const url = normalizeUrl(urlInput.value);
-    const key = keyInput.value.trim();
-    const email = emailInput.value.trim();
-    const password = passwordInput.value;
-    if (!email || !password || !key) throw new Error("Alamat, kunci anon, email, dan sandi wajib diisi.");
-    client = supabase.createClient(url, key);
-    const { error } = await client.auth.signInWithPassword({ email, password });
-    if (error) {
-      // Pertama kali masuk: buat akun Auth-nya sekalian dengan sandi pilihan sendiri,
-      // lalu masuk lagi. Setelah sign-up publik dimatikan, jalur ini tidak terpakai.
-      const { error: signUpError } = await client.auth.signUp({ email, password });
-      if (signUpError) throw new Error(describeError(error));
-      const { error: retryError } = await client.auth.signInWithPassword({ email, password });
-      if (retryError) throw new Error(describeError(retryError));
-    }
-    savedConfig = { url, key, email };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(savedConfig));
+    config = {
+      name: nameInput.value.trim(),
+      url: normalizeUrl(urlInput.value),
+      key: keyInput.value.trim()
+    };
+    if (!config.name || !config.key) throw new Error("Nama dan kunci anon wajib diisi.");
     knownMessageKeys = null;
     unreadAfterId = null;
     unreadBoundaryReady = false;
     clearReply();
-    await resolveMyMember();
-    await refresh(false);
+    await connectAndRender();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
     showChat();
-    setStatus(`Terhubung ke ${roomDisplayName(currentRoom)} sebagai ${myName}.`);
+    setStatus(`Terhubung ke ${currentRoomName}.`);
   } catch (error) {
     setStatus("");
     setError(error.message);
-    client = null;
   } finally {
     busy = false;
   }
@@ -1040,7 +1001,7 @@ setupForm.addEventListener("submit", async (event) => {
 
 sendForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!client || !myName || busy) return;
+  if (!config || busy) return;
   const text = messageInput.value.trim();
   if (!text) return;
 
@@ -1048,30 +1009,35 @@ sendForm.addEventListener("submit", async (event) => {
   setError("");
   setStatus("Mengirim pesan...", 0);
   const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
-  const cid = `${myName}-${Date.now()}-${random}`;
-  const to = recipientSelect ? (recipientSelect.value || "semua") : "semua";
-  const replyTo = replyToMessage && Number(replyToMessage.id) ? Number(replyToMessage.id) : null;
+  const mentions = extractMentions(text);
+  const message = {
+    id: 0,
+    from: config.name,
+    to: "semua",
+    kind: "chat",
+    room: "umum",
+    text,
+    ts: new Date().toISOString(),
+    cid: `${config.name}-${Date.now()}-${random}`
+  };
+  if (replyToMessage && Number(replyToMessage.id)) message.replyTo = Number(replyToMessage.id);
+  if (mentions.length) message.mentions = mentions;
+  const sentAt = message.ts;
 
   try {
-    let sentId = null;
-    let lastError = null;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      try {
-        sentId = await sendMessageRow({ to, text, cid, replyTo });
-        lastError = null;
-        break;
-      } catch (error) {
-        lastError = error;
-        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+    const doc = await writeWithRetry({
+      message,
+      apply(docToUpdate) {
+        const target = docToUpdate.members.find((item) => item && item.name === config.name);
+        if (target) target.lastSeen = sentAt;
       }
-    }
-    if (lastError) throw lastError;
-    await refresh(false);
+    });
+    render(doc);
     messageInput.value = "";
     mentionPopover.hidden = true;
     clearReply();
     chatViewport.scrollTop = chatViewport.scrollHeight;
-    setStatus(sentId ? "Pesan terkirim." : "Pesan terkirim.");
+    setStatus("Pesan terkirim.");
   } catch (error) {
     setStatus("");
     setError(error.message);
@@ -1087,10 +1053,13 @@ function closeDrawer() {
 }
 
 function openSettings() {
-  signOutAndShowSetup();
+  closeDrawer();
+  topbarMenu.hidden = true;
+  topbarMore.setAttribute("aria-expanded", "false");
+  setError("");
+  setStatus("");
+  showSetup();
 }
-
-if (recipientSelect) recipientSelect.addEventListener("change", updateMessagePlaceholder);
 
 document.getElementById("refresh").addEventListener("click", () => refresh(true));
 document.getElementById("settings").addEventListener("click", openSettings);
@@ -1104,17 +1073,6 @@ document.getElementById("toggle-key").addEventListener("click", (event) => {
   event.currentTarget.setAttribute("aria-label", show ? "Sembunyikan kunci anon" : "Lihat kunci anon");
   event.currentTarget.setAttribute("aria-pressed", String(show));
 });
-const togglePassword = document.getElementById("toggle-password");
-if (togglePassword) {
-  togglePassword.innerHTML = eyeIcon;
-  togglePassword.addEventListener("click", (event) => {
-    const show = passwordInput.type === "password";
-    passwordInput.type = show ? "text" : "password";
-    event.currentTarget.innerHTML = show ? eyeOffIcon : eyeIcon;
-    event.currentTarget.setAttribute("aria-label", show ? "Sembunyikan sandi" : "Lihat sandi");
-    event.currentTarget.setAttribute("aria-pressed", String(show));
-  });
-}
 document.getElementById("mobile-menu").addEventListener("click", (event) => {
   sidebar.classList.add("open");
   backdrop.classList.add("open");
@@ -1145,7 +1103,12 @@ document.addEventListener("keydown", (event) => {
     topbarMore.setAttribute("aria-expanded", "false");
     searchPanel.hidden = true;
     searchToggle.setAttribute("aria-expanded", "false");
+    renameModal.hidden = true;
     mentionPopover.hidden = true;
+    if (openEmojiMessageKey) {
+      openEmojiMessageKey = null;
+      if (currentDoc) render(currentDoc);
+    }
   }
 });
 
@@ -1167,7 +1130,7 @@ document.getElementById("search-clear").addEventListener("click", () => {
 });
 document.getElementById("quote-cancel").addEventListener("click", () => {
   clearReply();
-  render();
+  if (currentDoc) render(currentDoc);
   messageInput.focus();
 });
 messageInput.addEventListener("input", updateMentionPopover);
@@ -1179,38 +1142,60 @@ notificationButton.addEventListener("click", async () => {
   topbarMore.setAttribute("aria-expanded", "false");
   await toggleNotifications();
 });
+document.getElementById("menu-rename-room").addEventListener("click", () => {
+  topbarMenu.hidden = true;
+  topbarMore.setAttribute("aria-expanded", "false");
+  roomNameInput.value = currentRoomName;
+  renameModal.hidden = false;
+  roomNameInput.focus();
+  roomNameInput.select();
+});
+document.getElementById("rename-cancel").addEventListener("click", () => {
+  renameModal.hidden = true;
+});
+renameModal.addEventListener("pointerdown", (event) => {
+  if (event.target === renameModal) renameModal.hidden = true;
+});
+renameForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!config || busy) return;
+  const nextName = roomNameInput.value.trim().slice(0, 60);
+  if (!nextName) {
+    setError("Nama ruangan wajib diisi.");
+    return;
+  }
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        docToUpdate.roomName = nextName;
+      },
+      verify(docToCheck) {
+        return normalizeDoc(docToCheck).roomName === nextName;
+      }
+    });
+    render(doc);
+    renameModal.hidden = true;
+    setStatus("Nama ruangan disimpan.");
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && client && myName && currentMessages.length) {
-    render();
+  if (!document.hidden && config && currentDoc) {
+    render(currentDoc);
+    maybeTouchLastSeen(currentDoc);
   }
 });
 
 updateNotificationButton();
 applyTheme(localStorage.getItem(THEME_KEY) || "dark");
-
-// Pulihkan sesi: kalau ada konfigurasi tersimpan dan sesi Auth masih
-// hidup, langsung masuk ruangan; kalau tidak, tampilkan form masuk.
-(async function init() {
-  if (!savedConfig) {
-    showSetup();
-    return;
-  }
-  try {
-    if (typeof supabase === "undefined") {
-      showSetup();
-      return;
-    }
-    client = supabase.createClient(savedConfig.url, savedConfig.key);
-    const { data: { session } } = await client.auth.getSession();
-    if (!session) {
-      showSetup();
-      return;
-    }
-    await resolveMyMember();
-    await refresh(false);
-    showChat();
-  } catch (error) {
-    setError(error.message);
-    showSetup();
-  }
-})();
+if (config) {
+  showChat();
+  refresh(false);
+} else {
+  showSetup();
+}
